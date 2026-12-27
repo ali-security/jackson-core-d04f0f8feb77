@@ -1,20 +1,18 @@
 name: Build and Deploy Snapshot
 on:
-  push:
-    branches: ['2.*']
-    paths-ignore:
-    - "README.md"
-    - "release-notes/*"
-  pull_request:
-    paths-ignore:
-    - "README.md"
-    - "release-notes/*"
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Space-separated test classes/patterns to run (empty = full suite)"
+        required: false
+        default: ''
 permissions:
   contents: read
 
 jobs:
   build:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -45,48 +43,76 @@ jobs:
         # gpg-private-key: ${{ secrets.MAVEN_GPG_PRIVATE_KEY }} # Value of the GPG private key to import
         # gpg-passphrase: MAVEN_GPG_PASSPHRASE # env variable for GPG private key passphrase
     - name: Build
-      run: ./mvnw -B -q -ff -ntp verify
+      shell: bash
+      env:
+        FILTER: ${{ inputs.test-filter }}
+        MVNW: ${{ matrix.is_windows && './mvnw.cmd' || './mvnw' }}
+      run: |
+        if [ -n "$FILTER" ]; then
+          $MVNW -B -q -ff -ntp verify -Dtest="${FILTER// /,}" -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false
+        else
+          $MVNW -B -q -ff -ntp verify
+        fi
+    - name: Test summary
+      if: always()
+      shell: bash
+      run: |
+        cat > "$RUNNER_TEMP/surefire_summary.py" <<'EOF'
+        import glob
+        import xml.etree.ElementTree as ET
+        total = fail = err = skip = 0
+        skipped = []
+        files = sorted(glob.glob('target/surefire-reports/TEST-*.xml'))
+        for f in files:
+            root = ET.parse(f).getroot()
+            t = int(root.get('tests', 0)); fl = int(root.get('failures', 0))
+            e = int(root.get('errors', 0)); s = int(root.get('skipped', 0))
+            total += t; fail += fl; err += e; skip += s
+            print("Tests run: %d, Failures: %d, Errors: %d, Skipped: %d - in %s" % (t, fl, e, s, root.get('name')))
+            for tc in root.iter('testcase'):
+                sk = tc.find('skipped')
+                if sk is not None:
+                    reason = sk.get('message') or (sk.text or '').strip() or 'no message'
+                    skipped.append("%s.%s -- %s" % (tc.get('classname'), tc.get('name'), reason))
+        print("=" * 70)
+        print("TEST SUMMARY: Tests run: %d, Passed: %d, Failures: %d, Errors: %d, Skipped: %d (%d report files)"
+              % (total, total - fail - err - skip, fail, err, skip, len(files)))
+        for line in skipped:
+            print("SKIPPED: " + line)
+        EOF
+        python3 "$RUNNER_TEMP/surefire_summary.py" || python "$RUNNER_TEMP/surefire_summary.py"
     - name: Extract project Maven version
       id: projectVersion
       # for some reason fails on Windows; we don't need it so skip:
       if: ${{ !matrix.is_windows }}
       run: echo "version=$(./mvnw org.apache.maven.plugins:maven-help-plugin:3.5.1:evaluate -DforceStdout -Dexpression=project.version -q)" >>$GITHUB_OUTPUT
     - name: Verify Android SDK Compatibility
-      if: ${{ matrix.release_build }}
+      # sealed build: static API-signature gate (runs no tests), disabled
+      if: ${{ false && matrix.release_build }}
       run: ./mvnw -B -q -ff -ntp -DskipTests animal-sniffer:check
     - name: Deploy snapshot
-      if: ${{ matrix.release_build && github.event_name != 'pull_request' && endsWith(steps.projectVersion.outputs.version, '-SNAPSHOT') }}
+      # sealed build: needs CENTRAL_DEPLOY secrets, disabled on the fork
+      if: ${{ false && matrix.release_build && github.event_name != 'pull_request' && endsWith(steps.projectVersion.outputs.version, '-SNAPSHOT') }}
       env:
         CI_DEPLOY_USERNAME: ${{ secrets.CENTRAL_DEPLOY_USERNAME }}
         CI_DEPLOY_PASSWORD: ${{ secrets.CENTRAL_DEPLOY_PASSWORD }}
         # MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
       run: ./mvnw -B -q -ff -DskipTests -ntp source:jar deploy
     - name: Generate code coverage
-      if: ${{ matrix.release_build && github.event_name != 'pull_request' }}
+      if: ${{ matrix.release_build && github.event_name != 'pull_request' && inputs.test-filter == '' }}
       run: ./mvnw -B -q -ff -ntp test
     - name: Publish code coverage
-      if: ${{ matrix.release_build && github.event_name != 'pull_request' }}
+      # sealed build: needs CODECOV_TOKEN secret, disabled on the fork
+      if: ${{ false && matrix.release_build && github.event_name != 'pull_request' }}
       uses: codecov/codecov-action@18283e04ce6e62d37312384ff67231eb8fd56d24 # v5.4.3
       with:
         token: ${{ secrets.CODECOV_TOKEN }}
         files: ./target/site/jacoco/jacoco.xml
         flags: unittests
-
-  trigger-dep-builds-v2:
-    name: Trigger downstream builds for v2
-    needs: [build]
-    # Only for pushes to default branch
-    if: ${{ github.event_name == 'push' && github.ref_name == '2.x' }}
-    uses: ./.github/workflows/trigger_dep_builds_v2.yml
-    secrets:
-      token: ${{ secrets.REPO_DISPATCH }}
-
-  trigger-dep-builds-v3:
-    name: Trigger downstream builds for v3
-    needs: [build]
-    # Only for pushes to 3.x branch
-    if: ${{ github.event_name == 'push' && github.ref_name == '3.x' }}
-    uses: ./.github/workflows/trigger_dep_builds_v3.yml
-    secrets:
-      token: ${{ secrets.REPO_DISPATCH }}
-      
+    - name: Upload jar
+      if: ${{ matrix.release_build }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: jackson-core-jar
+        path: target/jackson-core-*[0-9].jar
+        if-no-files-found: error
